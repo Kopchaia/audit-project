@@ -167,6 +167,8 @@ table.nt tr.st td.n{border-top:1px solid #000}
   <div class="card"><h2>รายการ ADJ ที่บันทึกแล้ว</h2><div id="adjList"></div></div>
 </section>
 
+<section class="tab" id="t-plan"><div id="planView"></div></section>
+
 <section class="tab" id="t-lead">
   <div class="card"><h2>Leadsheet</h2><div class="row"><span id="leadSummary"></span></div><div id="leadBody"></div></div>
 </section>
@@ -260,7 +262,7 @@ const NOTE_ORDER = ["cash","stinv","ar","stloan","inv","oca","restr","ltinv","nc
 /* ======================= state ======================= */
 function blankState(){ return {app:"audit-project",version:1,
   entity:{name:"",periodEnd:"",address:"",business:""}, years:{cur:null,prior:null},
-  tb:[], map:{}, nameMap:{}, adj:[], drafts:[], status:{}, noteText:{}, seq:1}; }
+  tb:[], map:{}, nameMap:{}, adj:[], drafts:[], status:{}, noteText:{}, seq:1, plan:blankPlan()}; }
 let S = blankState();
 let dirty = false;
 const $ = id => document.getElementById(id);
@@ -865,6 +867,149 @@ function printDocs(){
 }
 const sigBlock = () => `<div class="sig keep">ขอรับรองว่ารายการข้างต้นเป็นความจริงและถูกต้องทุกประการ<br><br>ลงชื่อ....................................................กรรมการ<br>(${phHtml(ph("ชื่อกรรมการผู้มีอำนาจลงนาม"))})</div>`;
 
+/* ======================= วางแผน: Materiality · Scoping · ROMM ======================= */
+const BENCH = [["REV","รายได้รวม"],["PBT","กำไร (ขาดทุน) ก่อนภาษีเงินได้"],["TA","สินทรัพย์รวม"],["EQ","ส่วนของผู้ถือหุ้นรวม"]];
+const ASSERT = [["ex","มีอยู่จริง"],["co","ครบถ้วน"],["ac","ถูกต้อง"],["cu","ตัดยอด"]];
+const LV = ["-","ต่ำ","กลาง","สูง"];
+const METHODS = ["MUS 95%","MUS 90%","Random","Analytical"];
+const REC = {3:"MUS 95%", 2:"MUS 90%", 1:"Analytical"};
+const REC_TXT = {3:"MUS 95%", 2:"MUS 90% หรือ Random", 1:"Analytical"};
+const SEC_TH = {CA:"สินทรัพย์หมุนเวียน",NCA:"สินทรัพย์ไม่หมุนเวียน",CL:"หนี้สินหมุนเวียน",NCL:"หนี้สินไม่หมุนเวียน",EQ:"ส่วนของผู้ถือหุ้น",REV:"รายได้",EXP:"ค่าใช้จ่าย",FIN:"ต้นทุนทางการเงิน",TAX:"ภาษีเงินได้"};
+function blankPlan(){ return {bench:"", omPct:null, pmPct:75, cttPct:5, reason:"", confirmed:null, scope:{}, romm:{}}; }
+function planCalc(){
+  const P = S.plan, F = S.tb.length ? computeFS() : null, bv = {};
+  BENCH.forEach(([k]) => bv[k] = F ? r2(F.cur[k]) : null);
+  const benchOk = !!P.bench && bv[P.bench] > 0;
+  const om = benchOk && P.omPct > 0 ? r2(bv[P.bench] * P.omPct / 100) : null;
+  const pm = om !== null && P.pmPct > 0 ? r2(om * P.pmPct / 100) : null;
+  const ctt = om !== null && P.cttPct > 0 ? r2(om * P.cttPct / 100) : null;
+  const lines = !F ? [] : LINES.filter(l => l.sec !== "NET").map(l => {
+    const cur = r2(F.cur[l.k] || 0), prior = r2(F.prior[l.k] || 0), sc = P.scope[l.k] || {};
+    const auto = pm !== null && Math.abs(cur) > pm, manual = !!(sc.manual && (sc.reason || "").trim());
+    return {k:l.k, sec:l.sec, cur, prior, auto, manual, sig: auto || manual, reason: sc.reason || ""};
+  }).filter(x => Math.abs(x.cur) > 0.004 || Math.abs(x.prior) > 0.004);
+  return {bv, benchOk, om, pm, ctt, lines, sig: lines.filter(x => x.sig)};
+}
+function rommOf(k, a){
+  const rec = (S.plan.romm[k] || {})[a] || {}, isRev = LINE[k]?.sec === "REV";
+  const ir = rec.ir ?? (isRev ? 3 : 0), cr = rec.cr || 0, romm = ir && cr ? Math.max(ir, cr) : 0;
+  const method = romm ? (rec.method || REC[romm]) : "";
+  const deviate = !!romm && method !== REC[romm] && !(romm === 2 && method === "Random");
+  return {ir, cr, romm, method, deviate, isRev, irReason: rec.irReason || ""};
+}
+function planSnap(c){ const P = S.plan; return {bench:P.bench, benchVal:c.bv[P.bench], omPct:P.omPct, pmPct:P.pmPct, cttPct:P.cttPct, om:c.om, pm:c.pm, ctt:c.ctt, reason:P.reason.trim()}; }
+function planState(c){ const P = S.plan, s = planSnap(c);
+  const missing = []; if (!c.benchOk) missing.push("เลือก Benchmark"); if (c.om === null) missing.push("กรอก % ของ OM");
+  if (c.pm === null) missing.push("กรอก % ของ PM"); if (c.ctt === null) missing.push("กรอก % ของ CTT"); if (!s.reason) missing.push("กรอกเหตุผลที่เลือก Benchmark");
+  const same = P.confirmed && Object.keys(s).every(k => P.confirmed[k] === s[k]);
+  return {missing, confirmed: !!same, stale: !!P.confirmed && !same, snap: s}; }
+function planStatusHtml(st){
+  if (st.confirmed) return `<span class="pill ok">ยืนยันแล้ว</span> <span class="mut small">${esc(new Date(S.plan.confirmed.at).toLocaleString("th-TH"))}</span>`;
+  if (st.stale) return `<span class="pill bad">ค่าเปลี่ยนหลังยืนยัน ต้องยืนยันใหม่</span>`;
+  return `<span class="pill warn">ยังไม่ยืนยัน</span>${st.missing.length ? ` <span class="mut small">ต้อง: ${esc(st.missing.join(" · "))}</span>` : ""}`; }
+function planStarted(){ const P = S.plan; return !!(P.bench || P.omPct !== null || P.reason.trim() || Object.keys(P.scope).length || Object.keys(P.romm).length); }
+function planSummaryHtml(c){
+  const P = S.plan, st = planState(c), bn = (BENCH.find(b => b[0] === P.bench) || [])[1];
+  const n = x => x === null || x === undefined ? "-" : fmt(x);
+  let h = `<table class="t small"><tr><th>Benchmark</th><td>${bn ? esc(bn) + " " + n(c.bv[P.bench]) : "-"}</td><th>สถานะ</th><td>${planStatusHtml(st)}</td></tr>
+    <tr><th>OM</th><td class="n">${n(c.om)} <span class="mut">(${P.omPct ?? "-"}% ของ Benchmark)</span></td><th>PM</th><td class="n">${n(c.pm)} <span class="mut">(${P.pmPct ?? "-"}% ของ OM)</span></td></tr>
+    <tr><th>CTT</th><td class="n">${n(c.ctt)} <span class="mut">(${P.cttPct ?? "-"}% ของ OM)</span></td><th>เหตุผลเลือก Benchmark</th><td>${esc(P.reason) || "-"}</td></tr></table>`;
+  h += `<h3>รายการ Significant (${c.sig.length} รายการ) · ROMM / วิธีตรวจ</h3>`;
+  if (!c.sig.length) return h + `<p class="mut">ยังไม่มีรายการ Significant</p>`;
+  h += `<table class="t small"><tr><th>รายการในงบ</th><th class="n">ยอด ${esc(yLabel("cur"))}</th><th>เหตุที่ Significant</th>${ASSERT.map(([, t]) => `<th>${t}</th>`).join("")}</tr>`;
+  for (const x of c.sig) {
+    h += `<tr><td>${esc(x.k)}</td><td class="n">${fmt(x.cur)}</td><td>${x.auto ? "เกิน PM" : "กำหนดเอง: " + esc(x.reason)}</td>` +
+      ASSERT.map(([a]) => { const r = rommOf(x.k, a); return `<td>${r.romm ? `${LV[r.romm]} · ${esc(r.method)}${r.deviate ? " *" : ""}` : `<span class="warn">ยังไม่ประเมิน</span>`}</td>`; }).join("") + `</tr>`; }
+  return h + `</table><p class="mut small">* วิธีตรวจต่างจากที่โปรแกรมแนะนำ (ผู้ใช้เลือกเอง)</p>`;
+}
+function renderPlan(){
+  const v = $("planView"), P = S.plan;
+  if (!S.tb.length) { v.innerHTML = `<div class="card"><p class="mut">ยังไม่ได้นำเข้า TB</p></div>`; return; }
+  const c = planCalc(), st = planState(c), n = x => x === null ? "-" : fmt(x);
+  const pin = (id, val) => `<input type="number" id="${id}" step="any" min="0" style="width:90px" value="${val ?? ""}"> %`;
+  let h = `<div class="card"><h2>1. Materiality</h2>
+    <p class="mut small">ยอดปี ${esc(yLabel("cur"))} จาก TB หลังรายการปรับปรุงที่กดรับแล้ว (ยอดเดียวกับงบ) ผู้ใช้เลือก Benchmark และกรอก % เอง โปรแกรมไม่เลือกให้</p>
+    ${S.drafts.length ? `<p class="warn small">มีร่าง RJE รอกดรับ ${S.drafts.length} รายการ ยอดอาจเปลี่ยนหลังกดรับ</p>` : ""}
+    <table class="t" style="max-width:760px"><tr><th>Benchmark</th><th class="n">ยอด</th></tr>
+    ${BENCH.map(([k, t]) => { const dis = !(c.bv[k] > 0); return `<tr><td><label><input type="radio" name="pBench" value="${k}" ${P.bench === k ? "checked" : ""} ${dis ? "disabled" : ""}> ${t}</label>${dis ? ` <span class="bad small">ติดลบหรือเป็นศูนย์ เลือกเป็น Benchmark ไม่ได้</span>` : ""}</td><td class="n">${n(c.bv[k])}</td></tr>`; }).join("")}</table>
+    ${P.bench && !c.benchOk ? `<p class="bad small">Benchmark ที่เลือกไว้ติดลบหรือเป็นศูนย์แล้ว ต้องเลือกใหม่</p>` : ""}
+    <table class="t" style="max-width:760px;margin-top:10px">
+      <tr><td>OM = Benchmark × ${pin("pOm", P.omPct)}</td><td class="n"><b id="pOmV">${n(c.om)}</b></td></tr>
+      <tr><td>PM = OM × ${pin("pPm", P.pmPct)}</td><td class="n"><b id="pPmV">${n(c.pm)}</b></td></tr>
+      <tr><td>CTT = OM × ${pin("pCtt", P.cttPct)}</td><td class="n"><b id="pCttV">${n(c.ctt)}</b></td></tr></table>
+    <div style="margin-top:8px"><label>เหตุผลที่เลือก Benchmark และ % (บังคับกรอกก่อนยืนยัน)</label><br><textarea id="pReason" rows="3" style="width:100%;max-width:760px">${esc(P.reason)}</textarea></div>
+    <div class="row"><button class="pri" id="pConfirm" ${st.missing.length ? "disabled" : ""}>ยืนยัน Materiality</button><span id="pStatus">${planStatusHtml(st)}</span></div></div>`;
+
+  h += `<div class="card"><h2>2. Scoping</h2>
+    <p class="mut small">ติดธง Significant อัตโนมัติเมื่อ |ยอดปี ${esc(yLabel("cur"))}| เกิน PM ${n(c.pm)} ถ้าจะกำหนดเป็น Significant เอง ให้กรอกเหตุผลเชิงคุณภาพก่อน แล้วติ๊ก "กำหนดเอง"</p>
+    ${c.pm === null ? `<p class="warn small">ยังคำนวณ PM ไม่ได้ ธงอัตโนมัติจะขึ้นเมื่อเลือก Benchmark และกรอก % ครบ</p>` : ""}
+    <div class="scroll"><table class="t small"><tr><th>หมวด</th><th>รายการในงบ</th><th class="n">${esc(yLabel("cur"))}</th><th class="n">${esc(yLabel("prior"))}</th><th>เทียบ PM</th><th style="width:30%">เหตุผลเชิงคุณภาพ</th><th>กำหนดเอง</th><th>ผล</th></tr>
+    ${c.lines.map((x, i) => `<tr class="${x.sig ? "hl" : ""}"><td class="mut">${SEC_TH[x.sec] || ""}</td><td>${esc(x.k)}</td><td class="n">${fmt(x.cur)}</td><td class="n">${fmt(x.prior)}</td>
+      <td>${c.pm === null ? "-" : x.auto ? `<span class="pill bad">เกิน PM</span>` : `<span class="mut">ไม่เกิน</span>`}</td>
+      <td><input data-sr="${i}" value="${esc(x.reason)}" placeholder="${x.auto ? "" : "กรอกก่อนจึงติ๊กกำหนดเองได้"}" style="width:100%"></td>
+      <td><label><input type="checkbox" data-sm="${i}" ${(S.plan.scope[x.k] || {}).manual ? "checked" : ""} ${x.auto || !x.reason.trim() ? "disabled" : ""}> กำหนดเอง</label></td>
+      <td>${x.sig ? "<b>Significant</b>" : "-"}</td></tr>`).join("")}</table></div></div>`;
+
+  h += `<div class="card"><h2>3. ROMM</h2>
+    <p class="mut small">ประเมินเฉพาะรายการ Significant · ROMM = ระดับที่สูงกว่าของความเสี่ยงสืบเนื่อง (IR) กับความเสี่ยงการควบคุม (CR) · วิธีตรวจที่แนะนำ: สูง = MUS 95% · กลาง = MUS 90% หรือ Random · ต่ำ = Analytical ผู้ใช้เปลี่ยนได้
+    · รายการรายได้ตั้ง IR เป็นสูงไว้ก่อน (ข้อสันนิษฐานความเสี่ยงการรับรู้รายได้) ลดได้เมื่อกรอกเหตุผล</p>
+    ${!c.sig.length ? `<p class="mut">ยังไม่มีรายการ Significant</p>` : ""}`;
+  c.sig.forEach(x => { const xi = c.lines.indexOf(x);
+    h += `<h3>${esc(x.k)} <span class="mut small">${fmt(x.cur)}</span></h3><table class="t small"><tr><th>Assertion</th><th>ความเสี่ยงสืบเนื่อง (IR)</th><th>ความเสี่ยงการควบคุม (CR)</th><th>ROMM</th><th>แนะนำ</th><th>วิธีตรวจที่ใช้</th></tr>` +
+      ASSERT.map(([a, t]) => { const r = rommOf(x.k, a), opt = (sel, from) => [1,2,3].map(l => `<option value="${l}" ${sel === l ? "selected" : ""}>${LV[l]}</option>`).join("");
+        const irSel = r.isRev
+          ? `<select data-ir="${xi}" data-a="${a}" ${r.irReason.trim() ? "" : "disabled"}>${opt(r.ir)}</select><br><input data-irr="${xi}" data-a="${a}" value="${esc(r.irReason)}" placeholder="เหตุผลถ้าจะลด IR ต่ำกว่าสูง" style="width:100%">`
+          : `<select data-ir="${xi}" data-a="${a}"><option value="0">-</option>${opt(r.ir)}</select>`;
+        return `<tr><td>${t}</td><td>${irSel}</td><td><select data-cr="${xi}" data-a="${a}"><option value="0">-</option>${opt(r.cr)}</select></td>
+          <td>${r.romm ? `<b>${LV[r.romm]}</b>` : `<span class="warn">รอเลือก</span>`}</td><td>${r.romm ? REC_TXT[r.romm] : "-"}</td>
+          <td>${r.romm ? `<select data-me="${xi}" data-a="${a}">${METHODS.map(m => `<option ${m === r.method ? "selected" : ""}>${m}</option>`).join("")}</select>${r.deviate ? ` <span class="pill warn">ต่างจากที่แนะนำ</span>` : ""}` : "-"}</td></tr>`; }).join("") + `</table>`; });
+  h += `</div>`;
+
+  h += `<div class="card"><div class="row"><h2 style="margin:0">4. สรุปการวางแผน</h2><span style="flex:1"></span><button id="pPrint">พิมพ์สรุปหน้าเดียว</button></div><div id="pSummary">${planSummaryHtml(c)}</div></div>`;
+  v.innerHTML = h;
+
+  const ch = () => { dirty = true; renderPlan(); };
+  const numv = el => el.value.trim() === "" ? null : (isFinite(parseFloat(el.value)) ? parseFloat(el.value) : null);
+  const rec = (i, a) => { const k = c.lines[i].k; S.plan.romm[k] = S.plan.romm[k] || {}; return S.plan.romm[k][a] = S.plan.romm[k][a] || {}; };
+  v.querySelectorAll("input[name=pBench]").forEach(r => r.onchange = () => { P.bench = r.value; ch(); });
+  [["pOm","omPct"],["pPm","pmPct"],["pCtt","cttPct"]].forEach(([id, k]) => $(id).onchange = () => { P[k] = numv($(id)); ch(); });
+  $("pReason").oninput = () => { P.reason = $("pReason").value; dirty = true; const s2 = planState(c);
+    $("pConfirm").disabled = s2.missing.length > 0; $("pStatus").innerHTML = planStatusHtml(s2); };
+  $("pReason").onchange = () => { $("pSummary").innerHTML = planSummaryHtml(planCalc()); };
+  $("pConfirm").onclick = () => { const s2 = planState(planCalc()); if (s2.missing.length) { alert("ยังยืนยันไม่ได้: " + s2.missing.join(" · ")); return; }
+    P.confirmed = {...s2.snap, at: new Date().toISOString()}; ch(); };
+  let pend = false;
+  v.querySelectorAll("[data-sr]").forEach(el => {
+    el.oninput = () => { const x = c.lines[+el.dataset.sr], sc = S.plan.scope[x.k] = S.plan.scope[x.k] || {}; sc.reason = el.value; dirty = true;
+      const cb = v.querySelector(`[data-sm="${el.dataset.sr}"]`); cb.disabled = x.auto || !el.value.trim();
+      if (!el.value.trim() && sc.manual) { sc.manual = false; cb.checked = false; pend = true; }
+      if (!sc.reason && !sc.manual) delete S.plan.scope[x.k]; };
+    el.onchange = () => { if (pend) { pend = false; ch(); } }; });
+  v.querySelectorAll("[data-sm]").forEach(el => el.onchange = () => { const x = c.lines[+el.dataset.sm]; const sc = S.plan.scope[x.k] = S.plan.scope[x.k] || {};
+    sc.manual = el.checked && !!(sc.reason || "").trim(); ch(); });
+  v.querySelectorAll("[data-ir]").forEach(el => el.onchange = () => { rec(+el.dataset.ir, el.dataset.a).ir = +el.value || undefined; ch(); });
+  v.querySelectorAll("[data-cr]").forEach(el => el.onchange = () => { rec(+el.dataset.cr, el.dataset.a).cr = +el.value || undefined; ch(); });
+  v.querySelectorAll("[data-me]").forEach(el => el.onchange = () => { const i = +el.dataset.me, a = el.dataset.a, r = rec(i, a), rm = rommOf(c.lines[i].k, a).romm;
+    if (el.value === REC[rm]) delete r.method; else r.method = el.value; ch(); });
+  v.querySelectorAll("[data-irr]").forEach(el => {
+    el.oninput = () => { const r = rec(+el.dataset.irr, el.dataset.a); r.irReason = el.value; dirty = true;
+      const sel = v.querySelector(`[data-ir="${el.dataset.irr}"][data-a="${el.dataset.a}"]`); sel.disabled = !el.value.trim();
+      if (!el.value.trim() && r.ir !== undefined && r.ir < 3) { delete r.ir; sel.value = "3"; pend = true; } };
+    el.onchange = () => { if (pend) { pend = false; ch(); } }; });
+  $("pPrint").onclick = printPlan;
+}
+function printPlan(){
+  const c = planCalc();
+  $("printArea").innerHTML = `<div class="pdoc"><div class="phd">${phHtml(coName())}<br>สรุปการวางแผนงานสอบบัญชี<br>สำหรับปีสิ้นสุดวันที่ ${esc(dateTH())}</div>${planSummaryHtml(c)}</div>`;
+  window.print();
+}
+function planInit(){
+  $("btnSave").onclick = () => {
+    if (S.tb.length && planStarted() && !planState(planCalc()).confirmed) alert("หมายเหตุ: ยังไม่ได้ยืนยัน Materiality ในแท็บวางแผน (หรือค่าเปลี่ยนหลังยืนยัน) งานจะบันทึกตามปกติ");
+    saveJson(); };
+  Object.assign(window.AuditApp, {planCalc, rommOf, planState, renderPlan});
+}
+
 /* ======================= save / open ======================= */
 function saveJson(){
   const data = {...S, savedAt: new Date().toISOString()};
@@ -890,6 +1035,7 @@ function validateState(d){
   if (Array.isArray(d.adj) && Array.isArray(d.tb)) { const codes = new Set(d.tb.map(a => a.code));
     d.adj.forEach(x => (x.lines || []).forEach(l => { if (l.acct && !codes.has(l.acct)) e.push(`${x.no}: บัญชี ${l.acct} ไม่อยู่ใน TB`); if (!l.acct && l.line && !LINE[l.line]) e.push(`${x.no}: รายการในงบ "${l.line}" ไม่อยู่ในรายการย่อ`); }));
     d.adj.forEach(x => { const t = x.lines.reduce((s,l) => s + l.dr - l.cr, 0); if (Math.abs(t) >= 0.005) e.push(`${x.no}: เดบิตไม่เท่าเครดิต`); }); }
+  if (d.plan !== undefined && (!isObj(d.plan) || (d.plan.scope !== undefined && !isObj(d.plan.scope)) || (d.plan.romm !== undefined && !isObj(d.plan.romm)))) e.push("plan ไม่ถูกต้อง");
   return e;
 }
 function loadState(d, silent){
@@ -897,12 +1043,13 @@ function loadState(d, silent){
   if (errs.length) { alert("เปิดไฟล์ไม่ได้ โครงสร้างไม่ถูกต้อง:\n- " + errs.slice(0, 12).join("\n- ")); return false; }
   if (!silent && (S.tb.length || S.adj.length) && !confirm("แทนที่งานที่เปิดอยู่ด้วยไฟล์นี้? งานที่ยังไม่บันทึกจะหายไป")) return false;
   const b = blankState(); S = {...b, ...d, entity:{...b.entity, ...d.entity}, nameMap: d.nameMap || {}};
+  S.plan = {...blankPlan(), ...(d.plan && typeof d.plan === "object" ? d.plan : {})};
   delete S.savedAt; TBW = null; MPW = null; $("tbCfg").innerHTML = ""; $("mapCfg").innerHTML = ""; EDIT = null; $("aLines").tBodies[0].innerHTML = ""; $("aDesc").value = "";
   dirty = false; renderAll(); return true;
 }
 
 /* ======================= nav / render ======================= */
-const TABS = [["entity","ข้อมูลกิจการ"],["import","นำเข้า TB"],["map","Mapping"],["tb","TB"],["adj","ADJ"],["lead","Leadsheet"],["bs","งบฐานะการเงิน"],["pl","งบกำไรขาดทุน"],["notes","หมายเหตุ"],["print","พิมพ์"]];
+const TABS = [["entity","ข้อมูลกิจการ"],["import","นำเข้า TB"],["map","Mapping"],["tb","TB"],["adj","ADJ"],["plan","วางแผน"],["lead","Leadsheet"],["bs","งบฐานะการเงิน"],["pl","งบกำไรขาดทุน"],["notes","หมายเหตุ"],["print","พิมพ์"]];
 let CUR = "entity";
 function showTab(t){ CUR = t; document.querySelectorAll("section.tab").forEach(s => s.classList.toggle("on", s.id === "t-" + t)); renderNav(); renderCurrent(); window.scrollTo(0, 0); }
 function renderNav(){
@@ -918,7 +1065,7 @@ function renderEntity(){
   $("overview").innerHTML = checkHtml(checks());
 }
 function renderCurrent(){
-  const f = {entity:renderEntity, import:renderTbCfg, map:() => { renderMap(); }, tb:renderTB, adj:renderAdj, lead:renderLead, bs:renderStatements, pl:renderStatements, notes:renderNotes}[CUR];
+  const f = {entity:renderEntity, import:renderTbCfg, map:() => { renderMap(); }, tb:renderTB, adj:renderAdj, plan:renderPlan, lead:renderLead, bs:renderStatements, pl:renderStatements, notes:renderNotes}[CUR];
   if (f) f();
 }
 function renderAll(){ renderNav(); renderCurrent(); }
@@ -950,6 +1097,7 @@ if (typeof XLSX === "undefined") setTimeout(() => { if (typeof XLSX === "undefin
 
 /* hooks สำหรับทดสอบอัตโนมัติ (ไม่ส่งข้อมูลออก) */
 window.AuditApp = {get S(){ return S; }, wbFromArrayBuffer, tbLoadWorkbook, tbDoImport, mapLoadWorkbook, mapDoImport, acceptDraft, computeFS, notesModel, notesStats, checks, saveJsonString: () => JSON.stringify(S), loadState, validateState, showTab, stmtRows};
+planInit();
 </script>
 </body>
 </html>
